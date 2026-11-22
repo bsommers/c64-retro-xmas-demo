@@ -135,7 +135,7 @@ function startAudio(){
   const comp=ac.createDynamicsCompressor();analyser=ac.createAnalyser();analyser.fftSize=128;analyser.smoothingTimeConstant=0.7;
   bus.connect(analyser);bus.connect(master);master.connect(comp);comp.connect(ac.destination);
   noiseBuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
-  nextT=ac.currentTime+0.15;setInterval(scheduler,25);}
+  nextT=ac.currentTime+0.15;setInterval(scheduler,25);ac.resume&&ac.resume();}
 function beatPulse(){if(!ac)return 0;const now=ac.currentTime;
   while(kicks.length&&kicks[0]<=now)lastKick=kicks.shift();return Math.exp(-(now-lastKick)*7);}
 const spec=new Uint8Array(64);
@@ -198,6 +198,7 @@ SC.push({name:'boot',dur:7,border:14,flash:14,draw(t){
   return 14;}});
 
 /* ---- 1: INTRO  (rasters, logo, scroller, spectrum) ---- */
+const GREET="   GREETINGS FLY OUT TO: ALL C64 SCENERS - THE FOREST ELVES - THE NORTH POLE CREW - EVERY SYSID AND SPRITE - CODERS, MUSICIANS AND GRAPHICIANS - AND YOU, FOR WATCHING!   ";
 const SCROLL="   HO HO HO!   MERRY CHRISTMAS TO ALL YOU C64 PEOPLE!   THIS DEMO RUNS ON PURE 8-BIT SPIRIT, 16 COLOURS AND A THREE VOICE "+
   "SYNTH THAT THINKS IT IS A SID CHIP...   GREETINGS TO SANTA, ALL NINE REINDEER, THE ELVES, AND EVERYONE WHO EVER TYPED  POKE 53280,0  "+
   "...   NOW SIT BACK, GRAB SOME COCOA, AND ENJOY THE TREES, THE TOWN, AND THE BIG NIGHT ITSELF...      ";
@@ -216,6 +217,10 @@ SC.push({name:'intro',dur:22,border:0,flash:1,draw(t){
   const pos=t*85,start=Math.floor(pos/16);
   for(let i=0;i<22;i++){const ch=SCROLL[(start+i)%SCROLL.length],x=i*16-(pos%16),y=134+Math.sin(x*0.035+t*4)*9;
     if(ch!==' ')TS(ch,x,y,[1,7,13,3,14,10][(i+start)%6],2,0);}
+  // greetings scroller (small, runs left-to-right)
+  {const gp=t*38,gs=Math.floor(gp/8),n=Math.ceil(W/8)+1;
+    for(let i=0;i<n;i++){const idx=((gs-i)%GREET.length+GREET.length)%GREET.length,ch=GREET[idx],x=i*8-(gp%8)+8;
+      const xx=W-x;if(ch!==' ')T(ch,xx,106,[7,3,13,1,10,14][(idx)%6]);}}
   // spectrum
   const live=getSpec();
   for(let i=0;i<32;i++){const v=live?spec[i+1]/255:(0.3+0.3*Math.sin(t*5+i));const h=Math.max(1,Math.floor(v*30));
@@ -413,6 +418,12 @@ function frame(now){
 }
 const go=()=>{if(started)return;started=true;startAudio();t0=performance.now();document.getElementById('start').remove();};
 document.getElementById('start').addEventListener('click',go);
+function soundStatus(){const h=document.getElementById('hint');if(!h)return;
+  const st=!ac?'NO AUDIO':ac.state!=='running'?'SOUND BLOCKED - CLICK PAGE':muted?'MUTED':'SOUND ON';
+  h.innerHTML='M MUTE ['+st+'] &middot; 1-5 JUMP TO SCENE &middot; F FULLSCREEN';}
+setInterval(soundStatus,300);
+['click','keydown','pointerdown','touchstart'].forEach(ev=>addEventListener(ev,()=>{if(ac&&ac.state!=='running')ac.resume();},true));
+document.addEventListener('visibilitychange',()=>{if(ac&&ac.state!=='running')ac.resume();});
 addEventListener('keydown',e=>{
   if(!started){go();return;}
   const k=e.key.toLowerCase();
