@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XMAS 64 - A Retro Christmas Demo</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#0b0b10;overflow:hidden;font-family:"Press Start 2P",monospace}
+  body{display:flex;align-items:center;justify-content:center}
+  #wrap{position:relative;width:min(100vw,calc(100vh*384/272));line-height:0}
+  canvas{width:100%;image-rendering:pixelated;image-rendering:crisp-edges;display:block}
+  #wrap::after{content:"";position:absolute;inset:0;pointer-events:none;
+    background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0,rgba(0,0,0,0) 2px,rgba(0,0,0,.14) 3px);}
+  #start{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    color:#6c5eb5;background:rgba(53,40,121,.55);cursor:pointer;text-align:center;line-height:2;font-size:clamp(8px,1.8vw,16px);z-index:2}
+  #start b{color:#b8c76f;animation:bl 1s steps(1) infinite}
+  @keyframes bl{50%{opacity:0}}
+  #hint{position:fixed;left:0;right:0;bottom:6px;text-align:center;color:#555;font-size:9px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="384" height="272"></canvas>
+  <div id="start"><div style="color:#9ad284">XMAS 64</div><div style="color:#fff">A RETRO CHRISTMAS DEMO</div><br><b>CLICK OR PRESS ANY KEY</b><div style="font-size:.7em;color:#9a6759;margin-top:1em">(TURN SOUND ON)</div></div>
+</div>
+<div id="hint">M MUTE &middot; 1-5 JUMP TO SCENE &middot; F FULLSCREEN</div>
+<script>
+"use strict";
+/* ============================================================
+   XMAS 64  -  single file C64-style Christmas demo
+   320x200 screen inside a 384x272 PAL-ish border, 16 colours,
+   3-voice "SID" synth (pulse / pulse / triangle + noise drums)
+   ============================================================ */
+const PAL=['#000000','#ffffff','#68372b','#70a4b2','#6f3d86','#588d43','#352879','#b8c76f',
+           '#6f4f25','#433900','#9a6759','#444444','#6c6c6c','#9ad284','#6c5eb5','#959595'];
+const cv=document.getElementById('c'),g=cv.getContext('2d');
+const SX=32,SY=36,W=320,H=200;
+g.imageSmoothingEnabled=false;
+
+/* ---------- drawing helpers (screen coordinates) ---------- */
+const R=(c,x,y,w,h)=>{g.fillStyle=PAL[c];g.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h));};
+const RP=(p,x,y,w,h)=>{g.fillStyle=p;g.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h));};
+const disc=(c,cx,cy,r)=>{for(let y=-r;y<=r;y++){const w=Math.sqrt(r*r-y*y)|0;R(c,cx-w,cy+y,w*2+1,1);}};
+const pcache={};
+function chk(a,b){const k=a+','+b;if(pcache[k])return pcache[k];
+  const c=document.createElement('canvas');c.width=c.height=2;const x=c.getContext('2d');
+  x.fillStyle=PAL[a];x.fillRect(0,0,2,2);x.fillStyle=PAL[b];x.fillRect(0,0,1,1);x.fillRect(1,1,1,1);
+  return pcache[k]=g.createPattern(c,'repeat');}
+const hash=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s);};
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const ease=t=>{t=clamp(t,0,1);return t*t*(3-2*t);};
+
+/* ---------- 8x8 text, thresholded to crisp pixels ---------- */
+let gcache={};
+function glyph(ch,col){
+  const k=ch+col;if(gcache[k])return gcache[k];
+  const c=document.createElement('canvas');c.width=c.height=8;
+  const x=c.getContext('2d',{willReadFrequently:true});
+  x.font='8px "Press Start 2P", monospace';x.textBaseline='top';x.fillStyle='#fff';x.fillText(ch,0,0);
+  const d=x.getImageData(0,0,8,8),v=parseInt(PAL[col].slice(1),16);
+  for(let i=0;i<64;i++){const on=d.data[i*4+3]>100;
+    d.data[i*4]=v>>16&255;d.data[i*4+1]=v>>8&255;d.data[i*4+2]=v&255;d.data[i*4+3]=on?255:0;}
+  x.putImageData(d,0,0);return gcache[k]=c;}
+function T(s,x,y,col,sc=1){for(let i=0;i<s.length;i++){const ch=s[i];if(ch===' ')continue;
+  g.drawImage(glyph(ch,col),Math.round(x+i*8*sc),Math.round(y),8*sc,8*sc);}}
+const TS=(s,x,y,col,sc=1,sh=0)=>{T(s,x+sc,y+sc,sh,sc);T(s,x,y,col,sc);};
+const TC=(s,y,col,sc=1,sh=-1)=>{const x=(W-s.length*8*sc)/2;sh>=0?TS(s,x,y,col,sc,sh):T(s,x,y,col,sc);};
+
+/* ============================================================
+   AUDIO  -  SID-flavoured synth
+   ============================================================ */
+let ac=null,bus,master,analyser,muted=false,pulses={};
+const kicks=[];let lastKick=-9,P=0;
+const NM={C:0,D:2,E:4,F:5,G:7,A:9,B:11};
+const midi=s=>12*(parseInt(s.slice(1))+1)+NM[s[0]];
+const mtof=m=>440*Math.pow(2,(m-69)/12);
+const parse=s=>s.trim().split(/\s+/).map(t=>{const [n,l]=t.split(':');return [n==='R'?-1:midi(n),+l];});
+
+/* Song: Jingle Bells (16 bars of 4/4) + We Wish You a Merry Christmas (9 bars of 3/4).
+   Both public-domain melodies. Each bar: steps, chord-root pitch class, notes. */
+const JA="E4:4 E4:4 E4:8 E4:4 E4:4 E4:8 E4:4 G4:4 C4:6 D4:2 E4:16";
+const JB="F4:4 F4:4 F4:6 F4:2 F4:4 E4:4 E4:4 E4:2 E4:2 E4:4 D4:4 D4:4 E4:4 D4:8 G4:8";
+const JC="F4:4 F4:4 F4:6 F4:2 F4:4 E4:4 E4:4 E4:2 E4:2 G4:4 G4:4 F4:4 D4:4 C4:16";
+function barsFrom(str,steps,roots,shift,waltz){
+  const notes=parse(str).map(([m,l])=>[m<0?-1:m+shift,l]);const bars=[];let cur=[],acc=0,bi=0;
+  for(const n of notes){cur.push(n);acc+=n[1];if(acc>=steps){bars.push({steps,root:roots[bi++],notes:cur,waltz});cur=[];acc=0;}}
+  return bars;}
+const SONG=[
+  ...barsFrom(JA+" "+JB+" "+JA+" "+JC,16,[0,0,0,0,5,0,7,7,0,0,0,0,5,0,7,0],12,false),
+  ...barsFrom("R:8 G4:4 C5:4 C5:2 D5:2 C5:2 B4:2 A4:4 A4:4 A4:4 D5:4 D5:2 E5:2 D5:2 C5:2 B4:4 G4:4 G4:4 "+
+              "E5:4 E5:2 F5:2 E5:2 D5:2 C5:4 A4:4 G4:2 G4:2 A4:4 D5:4 B4:4 C5:12",12,[0,0,5,7,7,0,5,7,0],0,true)
+];
+const STEPS=[];SONG.forEach(b=>{let pos=0;const starts={};
+  for(const [m,l] of b.notes){starts[pos]={m,l};pos+=l;}
+  for(let s=0;s<b.steps;s++)STEPS.push({bs:s,bar:b,note:starts[s]||null});});
+let stepIdx=0,nextT=0;const SD=0.105;
+
+function pulseWave(d){if(pulses[d])return pulses[d];const N=48,re=new Float32Array(N+1),im=new Float32Array(N+1);
+  for(let n=1;n<=N;n++){re[n]=Math.sin(2*Math.PI*n*d)/(n*Math.PI);im[n]=(1-Math.cos(2*Math.PI*n*d))/(n*Math.PI);}
+  return pulses[d]=ac.createPeriodicWave(re,im);}
+function voice(kind,m,t,dur,vol,duty,vib){
+  const o=ac.createOscillator(),gn=ac.createGain();
+  if(kind==='tri')o.type='triangle';else o.setPeriodicWave(pulseWave(duty));
+  o.frequency.value=mtof(m);
+  gn.gain.setValueAtTime(0.0001,t);gn.gain.linearRampToValueAtTime(vol,t+0.006);
+  gn.gain.exponentialRampToValueAtTime(vol*0.55,t+Math.min(0.12,dur));
+  gn.gain.setValueAtTime(vol*0.5,t+dur);gn.gain.linearRampToValueAtTime(0.0001,t+dur+0.04);
+  if(vib){const l=ac.createOscillator(),lg=ac.createGain();l.frequency.value=6;lg.gain.setValueAtTime(0,t);
+    lg.gain.linearRampToValueAtTime(14,t+0.25);l.connect(lg);lg.connect(o.detune);l.start(t);l.stop(t+dur+0.1);}
+  o.connect(gn);gn.connect(bus);o.start(t);o.stop(t+dur+0.08);}
+let noiseBuf;
+function noise(t,dur,vol,type,freq,q){
+  const s=ac.createBufferSource();s.buffer=noiseBuf;const f=ac.createBiquadFilter();f.type=type;f.frequency.value=freq;f.Q.value=q||1;
+  const gn=ac.createGain();gn.gain.setValueAtTime(vol,t);gn.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  s.connect(f);f.connect(gn);gn.connect(bus);s.start(t,Math.random()*0.5);s.stop(t+dur+0.02);}
+function kick(t){const o=ac.createOscillator(),gn=ac.createGain();o.frequency.setValueAtTime(160,t);
+  o.frequency.exponentialRampToValueAtTime(38,t+0.12);gn.gain.setValueAtTime(0.9,t);gn.gain.exponentialRampToValueAtTime(0.0001,t+0.2);
+  o.connect(gn);gn.connect(bus);o.start(t);o.stop(t+0.22);kicks.push(t);}
+const ARP=[0,4,7,12,7,4];
+function playStep(s,t){
+  const {bs,bar,note}=s,r=bar.root;
+  if(note&&note.m>=0)voice('pulse',note.m,t,note.l*SD*0.9,0.20,0.25,note.l>=6);       // lead  (voice 1)
+  voice('pulse',60+r+ARP[(bs)%ARP.length],t,SD*0.8,0.065,0.125);                       // arp   (voice 2)
+  if(bs%2===0)voice('tri',(bs%4===0?36:48)+r,t,SD*(bs%4===0?1.9:0.9),0.42,0);          // bass  (voice 3)
+  const k=bar.waltz?bs===0:(bs%8===0), sn=bar.waltz?(bs===4||bs===8):(bs%8===4);
+  if(k)kick(t);
+  if(sn){noise(t,0.14,0.30,'bandpass',1900,0.8);voice('tri',55,t,0.05,0.15,0);}
+  if(bs%2===0)noise(t,0.045,bs%4===0?0.10:0.06,'highpass',7500,1);}
+function scheduler(){
+  while(nextT<ac.currentTime+0.25){playStep(STEPS[stepIdx],nextT);stepIdx=(stepIdx+1)%STEPS.length;nextT+=SD;}}
+function startAudio(){
+  try{ac=new (window.AudioContext||window.webkitAudioContext)();}catch(e){return;}
+  bus=ac.createGain();master=ac.createGain();master.gain.value=0.55;
+  const comp=ac.createDynamicsCompressor();analyser=ac.createAnalyser();analyser.fftSize=128;analyser.smoothingTimeConstant=0.7;
+  bus.connect(analyser);bus.connect(master);master.connect(comp);comp.connect(ac.destination);
+  noiseBuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  nextT=ac.currentTime+0.15;setInterval(scheduler,25);}
+function beatPulse(){if(!ac)return 0;const now=ac.currentTime;
+  while(kicks.length&&kicks[0]<=now)lastKick=kicks.shift();return Math.exp(-(now-lastKick)*7);}
+const spec=new Uint8Array(64);
+function getSpec(){if(analyser){analyser.getByteFrequencyData(spec);return true;}return false;}
+
+/* ============================================================
+   SHARED SPRITES
+   ============================================================ */
+const LIGHTS=[2,7,3,10,1,4];
+function tree(cx,by,h,seed,t,o={}){
+  const c1=o.c1??5,c2=o.c2??13,lights=o.lights!==false,L=4;
+  h=Math.round(h);if(h<6)return;
+  const trunkH=Math.max(2,Math.round(h*0.12)),bodyH=h-trunkH,top=by-h,bot=by-trunkH,w=h*0.62,tw=Math.max(2,Math.round(h*0.1));
+  const hw=y=>{const f=(y-top)/bodyH;if(f<0||f>1)return 0;const l=Math.min(L-1,Math.floor(f*L)),lf=f*L-l;return (w/2)*((l+1)/L)*(0.3+0.7*lf)+0.5;};
+  R(8,cx-tw/2,bot,tw,trunkH);
+  for(let y=top;y<bot;y++){
+    const f=(y-top)/bodyH,l=Math.min(L-1,Math.floor(f*L)),lf=f*L-l,half=hw(y);
+    R(c1,cx-half,y,half*2,1);
+    if(c2!==c1&&lf>0.15&&((y>>1)+l)%2===0)R(c2,cx-half+1,y,Math.max(1,half*0.55),1);
+    if(lf<0.14&&h>30)R(1,cx-half*0.85,y,half*1.7,1);}
+  if(lights){const n=Math.floor(h/5),sz=h>110?3:h>45?2:1;
+    for(let k=0;k<n;k++){const fr=0.12+0.85*hash(seed*13+k),y=top+fr*bodyH,half=hw(y);
+      const x=cx+(hash(seed*7+k*3.1)*2-1)*half*0.82,on=((t*2.5+hash(k+seed)*4)%2)<1.4;
+      if(on)R(LIGHTS[(k+seed)%LIGHTS.length],x,y,sz,sz);}}
+  const s=Math.max(1,Math.round(h/28));const tw2=Math.floor(t*4)%2===0;
+  R(7,cx-s,top-s*2,s*2+1,s*2+1);R(7,cx-s*2-1,top-s-1,s*4+3,1);R(7,cx,top-s*3-1,1,s*4+3);
+  if(tw2)R(1,cx,top-s-1,1,1);}
+function presents(x,y,t){
+  const defs=[[0,0,16,12,2,7],[17,3,12,9,14,1],[-13,4,12,8,5,7],[30,-1,10,7,4,13]];
+  for(const [dx,dy,w,h,c,rb] of defs){R(c,x+dx,y+dy-h,w,h);R(rb,x+dx+w/2-1,y+dy-h,2,h);R(rb,x+dx,y+dy-h/2,w,2);R(rb,x+dx+w/2-3,y+dy-h-2,6,2);}}
+function snow(t,n,sp,col=1,sz=1){
+  for(let i=0;i<n;i++){const ph=hash(i)*6.28,x=(hash(i+9)*W+Math.sin(t*0.8+ph)*8+t*3*sz)%W,y=(hash(i+3)*H+t*sp*(0.6+hash(i+5)*0.8))%H;
+    R(i%5===0?15:col,x,y,sz,sz);}}
+function stars(t,n,y1){
+  for(let i=0;i<n;i++){const x=hash(i*2.3)*W,y=hash(i*5.1)*y1,tw=((t*1.3+hash(i)*7)%3)<2.6;
+    if(tw)R(hash(i+7)>0.8?1:15,x,y,1,1);}}
+
+/* ============================================================
+   SCENES
+   ============================================================ */
+const SC=[];
+
+/* ---- 0: C64 BOOT ---- */
+SC.push({name:'boot',dur:7,border:14,flash:14,draw(t){
+  R(6,0,0,W,H);
+  const lines=[[0,'    **** COMMODORE 64 BASIC V2 ****'],[16,' 64K RAM SYSTEM  38911 BASIC BYTES FREE'],[40,'READY.']];
+  T(lines[0][1],0,8,14);T(lines[1][1],0,24,14);T('READY.',0,48,14);
+  const cmd='LOAD"XMAS DEMO",8,1';
+  const typed=clamp(Math.floor((t-0.8)*9),0,cmd.length);
+  T(cmd.slice(0,typed),0,56,14);
+  let y=64;
+  if(t>2.6){T('SEARCHING FOR XMAS DEMO',0,y,14);y+=16;}
+  if(t>3.2){T('LOADING',0,y,14);y+=8;}
+  if(t>5.6){T('READY.',0,y+8,14);T('RUN',0,y+16,14);y+=16;}
+  if(t<=5.6&&t>3.2){/* loader stripes are in the border */}
+  const cy=t>5.6?y+16:t>3.2?y+8:t>2.6?y-16+8:56;
+  if(Math.floor(t*2.5)%2===0&&t<6.6)R(14,(t>5.6?3:t>3.2?7:typed)*8,cy,8,8);
+  if(t>3.2&&t<5.6){for(let i=0;i<9;i++)R(Math.floor(hash(Math.floor(t*60)+i)*16),0,0,0,0);}
+},borderFn(t,y){ if(t>3.2&&t<5.6){const b=Math.floor(y/3+t*80);return [0,1,2,3,4,5,6,7,8,10,14][Math.floor(hash(b)*11)];}
+  return 14;}});
+
+/* ---- 1: INTRO  (rasters, logo, scroller, spectrum) ---- */
+const SCROLL="   HO HO HO!   MERRY CHRISTMAS TO ALL YOU C64 PEOPLE!   THIS DEMO RUNS ON PURE 8-BIT SPIRIT, 16 COLOURS AND A THREE VOICE "+
+  "SYNTH THAT THINKS IT IS A SID CHIP...   GREETINGS TO SANTA, ALL NINE REINDEER, THE ELVES, AND EVERYONE WHO EVER TYPED  POKE 53280,0  "+
+  "...   NOW SIT BACK, GRAB SOME COCOA, AND ENJOY THE TREES, THE TOWN, AND THE BIG NIGHT ITSELF...      ";
+const BARPAL=[[2,10,7,1,7,10,2],[6,14,3,1,3,14,6],[5,13,1,13,5],[4,14,3,14,4]];
+SC.push({name:'intro',dur:22,border:0,flash:1,draw(t){
+  R(0,0,0,W,H);stars(t,0,0);
+  for(let i=0;i<70;i++){const sp=[12,25,50][i%3],x=(hash(i*1.7)*W-t*sp)%W,xx=x<0?x+W:x;R([11,12,15][i%3],xx,hash(i*4.1)*H,1,1);}
+  for(let b=0;b<4;b++){const pal=BARPAL[b],yc=100+Math.sin(t*1.3+b*1.2)*70;
+    for(let i=0;i<pal.length;i++)R(pal[i],0,yc+(i-pal.length/2)*3,W,3);}
+  const word="X-MAS 64";
+  for(let i=0;i<word.length;i++){const x=34+i*31,y=26+Math.sin(t*3.2+i*0.7)*9,c=[1,7,13,3,14,10][(i+Math.floor(t*6))%6];
+    if(word[i]!==' ')TS(word[i],x,y,c,3,0);}
+  TC('A RETRO CHRISTMAS DEMO',72,1,1,0);
+  TC('- 2026 EDITION -',84,7,1,0);
+  // scroller
+  const pos=t*85,start=Math.floor(pos/16);
+  for(let i=0;i<22;i++){const ch=SCROLL[(start+i)%SCROLL.length],x=i*16-(pos%16),y=134+Math.sin(x*0.035+t*4)*9;
+    if(ch!==' ')TS(ch,x,y,[1,7,13,3,14,10][(i+start)%6],2,0);}
+  // spectrum
+  const live=getSpec();
+  for(let i=0;i<32;i++){const v=live?spec[i+1]/255:(0.3+0.3*Math.sin(t*5+i));const h=Math.max(1,Math.floor(v*30));
+    for(let k=0;k<h;k+=3)R(k<10?5:k<20?7:2,i*10,H-4-k,8,2);}
+},borderFn(t,y){const v=Math.sin(y*0.045+t*3)+Math.sin(y*0.021-t*2);
+  if(v>1.2)return 1;if(v>0.8)return 7;if(v>0.3)return 2;if(v>-0.3)return 10;if(v>-0.9)return 6;return 0;}});
+
+/* ---- 2: THE TREES ---- */
+SC.push({name:'trees',dur:26,border:6,flash:14,draw(t){
+  R(0,0,0,W,H);stars(t,70,100);
+  RP(chk(0,6),0,60,W,30);R(6,0,90,W,40);
+  disc(1,270,32,11);disc(15,267,29,3);disc(15,274,36,2);
+  // far hills
+  for(let x=0;x<W;x+=2){const y=118+Math.sin(x*0.035)*7+Math.sin(x*0.09+1)*3;R(14,x,y,2,40);R(1,x,y,2,1);}
+  const rows=[{par:0.22,h:34,by:134,sp:44,c1:5,c2:5,ln:false},{par:0.5,h:54,by:154,sp:64,c1:5,c2:13,ln:true},{par:1,h:86,by:186,sp:100,c1:5,c2:13,ln:true}];
+  rows.forEach((r,ri)=>{
+    if(ri===1){R(1,0,138,W,62);for(let y=140;y<200;y+=6)R(15,0,y,W,1);}
+    const off=t*9*r.par,base=Math.floor(off/r.sp);
+    for(let i=-1;i<W/r.sp+2;i++){const id=i+base+1000,cx=i*r.sp-(off%r.sp)+hash(id*1.3+ri)*14;
+      tree(cx,r.by+hash(id+ri*9)*6-3,r.h*(0.85+hash(id*2+ri)*0.3),id*3+ri,t,{c1:r.c1,c2:r.c2,lights:r.ln});}
+    if(ri===2){ }
+  });
+  snow(t,90,18,1,1);snow(t+3,24,34,1,2);
+  // big tree
+  const p=ease((t-8)/5);
+  if(p>0){R(0,100,0,120,0);tree(160,192,170*p,77,t);if(t>13)presents(160,196,t);}
+  if(t<6)TC('DEEP IN THE FOREST...',8,1,1,0);
+  else if(t>13)TC('O CHRISTMAS TREE',8,Math.floor(t*3)%2?1:7,2,0);
+  else if(t>8)TC('SOMETHING SPARKLES',8,7,1,0);
+  snow(t+7,26,40,1,2);
+}});
+
+/* ---- 3: THE TOWN ---- */
+const HOUSES=[];let WORLD=0;
+(function(){let x=8,i=0;while(x<640){const church=i===5;const w=church?60:34+Math.floor(hash(i)*22),h=church?34:30+Math.floor(hash(i+50)*24);
+  HOUSES.push({x,w,h,church,col:[2,8,10,14,4,5][Math.floor(hash(i+7)*6)],lit:hash(i+3),chim:0.15+hash(i+11)*0.6,tree:hash(i+21)>0.5});
+  x+=w+6+Math.floor(hash(i+9)*10);i++;}WORLD=x;})();
+SC.push({name:'town',dur:28,border:0,flash:6,draw(t){
+  const GY=150;
+  R(0,0,0,W,H);RP(chk(0,6),0,34,W,12);R(6,0,46,W,30);RP(chk(6,14),0,76,W,10);R(14,0,86,W,GY-86);
+  stars(t,60,70);
+  disc(1,58,36,15);disc(15,53,32,4);disc(15,64,41,3);disc(15,60,28,2);
+  for(let x=0;x<W;x+=2){const y=126+Math.sin(x*0.03+2)*6+Math.sin(x*0.11)*2;R(12,x,y,2,GY-y);R(15,x,y,2,1);}
+  const cam=t*9;
+  for(const rep of [-1,0,1]){const ox=rep*WORLD-(cam%WORLD);
+    HOUSES.forEach((hs,hi)=>{
+      const x=hs.x+ox;if(x>W+30||x+hs.w<-30)return;
+      const top=GY-hs.h;
+      if(hs.church){
+        R(10,x,top,hs.w-18,hs.h);R(2,x+hs.w-24,top-36,18,hs.h+36);
+        for(let r=0;r<22;r++){const rw=(r+1)/22*24;R(11,x+hs.w-15-rw/2,top-36-22+r,rw,1);}
+        R(1,x+hs.w-15-12,top-36-22+1,0,0);R(7,x+hs.w-16,top-36-34,2,10);R(7,x+hs.w-19,top-36-31,8,2);
+        disc(1,x+hs.w-15,top-26,5);R(0,x+hs.w-15,top-30,1,5);R(0,x+hs.w-15,top-26,3,1);
+        R(7,x+hs.w-18,top-10,6,10);R(0,x+hs.w-17,top-8,4,8);   // belfry
+        for(let r=0;r<14;r++){const rw=(r+1)/14*(hs.w-14);R(1,x+(hs.w-18)/2-rw/2+2,top-14+r,rw,1);}
+        for(let k=0;k<3;k++){R(7,x+6+k*13,top+8,6,16);R(0,x+7+k*13,top+9,4,3);}
+        R(8,x+(hs.w-18)/2-4,GY-14,8,14);
+        return;}
+      R(hs.col,x,top,hs.w,hs.h);
+      for(let y=top+2;y<GY;y+=4)R(0,x,y,hs.w,0);
+      // chimney
+      const chx=x+hs.w*hs.chim,roofH=Math.round(hs.w*0.36);
+      R(2,chx,top-roofH*0.8-6,6,14);R(1,chx-1,top-roofH*0.8-7,8,2);
+      // roof
+      for(let r=0;r<roofH;r++){const rw=(r+1)/roofH*(hs.w+8);R(r<roofH-3?1:15,x+hs.w/2-rw/2,top-roofH+r,rw,1);}
+      R(15,x-4,top-1,hs.w+8,2);
+      // windows
+      const cols=hs.w>46?3:2;
+      for(let c=0;c<cols;c++)for(let rr=0;rr<(hs.h>42?2:1);rr++){
+        const wx=x+6+c*((hs.w-12)/cols),wy=top+5+rr*18,lit=hash(hi*7+c*3+rr+hs.lit*9)>0.25;
+        const fl=lit&&hash(Math.floor(t*3)+hi+c)>0.93?1:7;
+        R(8,wx-1,wy-1,9,11);R(lit?fl:0,wx,wy,7,9);R(8,wx+3,wy,1,9);R(8,wx,wy+4,7,1);}
+      R(8,x+hs.w/2-3,GY-13,7,13);R(7,x+hs.w/2+2,GY-7,1,1);
+      // wreath
+      disc(5,x+hs.w/2,GY-18,3);disc(hs.col,x+hs.w/2,GY-18,1);R(2,x+hs.w/2-1,GY-15,3,1);
+      // smoke
+      for(let k=0;k<6;k++){const a=((t*9+k*6)%36),sx=chx+3+Math.sin(a*0.2+k)*3+a*0.15,sy=top-roofH*0.8-8-a;
+        const s=a<14?2:3;R(a<25?15:12,sx,sy,s,s);}
+    });
+    // lamps & trees
+    for(let k=0;k<4;k++){const lx=k*WORLD/4+10+ox;if(lx<-10||lx>W+10)continue;
+      R(11,lx,GY-34,2,34);R(11,lx-2,GY-36,6,2);R(7,lx-1,GY-34,4,4);
+      for(let dy=-9;dy<=9;dy++)for(let dx=-9;dx<=9;dx++){if((dx+dy)&1)continue;const d=dx*dx+dy*dy;if(d<81&&d>9&&hash(dx*9+dy)>0.3)R(7,lx+1+dx,GY-31+dy,1,1);}}
+    const tx=WORLD*0.5+ox+10;if(tx>-30&&tx<W+30)tree(tx,GY+10,50,5,t,{});
+    const sx=WORLD*0.8+ox;if(sx>-30&&sx<W+30){disc(1,sx,GY+4,7);disc(1,sx,GY-6,5);disc(1,sx,GY-14,4);
+      R(0,sx-2,GY-15,1,1);R(0,sx+1,GY-15,1,1);R(8,sx,GY-13,4,1);R(2,sx-4,GY-10,8,2);R(0,sx-3,GY-21,6,4);R(0,sx-5,GY-18,10,1);}
+  }
+  // ground
+  R(1,0,GY,W,H-GY);for(let y=GY+4;y<H;y+=7)R(15,0,y,W,1);
+  R(3,0,GY+18,W,16);R(14,0,GY+22,W,1);R(14,0,GY+30,W,1);   // frozen road
+  for(let i=0;i<16;i++)R(1,((i*40-t*20)%(W+40)+W+40)%(W+40)-20,GY+25,14,2);
+  snow(t,100,22,1,1);snow(t+4,30,40,1,2);
+  const msg=t<5?'A QUIET NIGHT IN':t<12?'THE VILLAGE OF':'';
+  if(t<5)TC('A QUIET NIGHT IN',6,1,1,0);else if(t<10)TC('THE LITTLE VILLAGE',6,7,1,0);
+  else if(t>20)TC('EVERY WINDOW GLOWS',6,7,1,0);
+}});
+
+/* ---- 4: THE BIG NIGHT (sleigh + fireworks + big tree) ---- */
+const sleighPos=t=>{const p=clamp(t/16,0,1.2);return {x:-130+p*500,y:92-Math.sin(clamp(p,0,1)*Math.PI)*46+Math.sin(t*3)*3};};
+function reindeer(x,y,ph,lead,t){
+  [[0,0],[1,1],[13,1],[15,0]].forEach(([lx,k])=>R(9,x+lx+Math.round(Math.sin(ph+lx*0.9)*3),y+6,2,6));
+  R(8,x,y,17,6);R(8,x+14,y-5,4,7);R(8,x+17,y-7,6,5);R(10,x+22,y-4,2,3);R(0,x+20,y-6,1,1);R(1,x-2,y,2,2);
+  R(9,x+17,y-12,1,5);R(9,x+20,y-12,1,5);R(9,x+15,y-12,3,1);R(9,x+20,y-12,3,1);R(9,x+22,y-14,1,3);
+  if(lead){const b=Math.floor(t*4)%2;R(b?10:2,x+22,y-4,3,3);if(b)R(10,x+25,y-5,1,5);}}
+function sleigh(x,y){
+  R(7,x,y+12,28,2);R(7,x+27,y+8,2,6);R(7,x+2,y+10,1,3);R(7,x+20,y+10,1,3);
+  R(2,x+2,y,23,10);R(7,x+2,y+3,23,1);R(2,x,y-4,5,8);
+  R(8,x+1,y-8,8,9);R(7,x+3,y-9,2,2);              // gift sack
+  R(2,x+12,y-8,8,9);R(10,x+14,y-12,5,4);R(1,x+14,y-10,5,3);R(2,x+13,y-16,7,4);R(1,x+19,y-17,2,2);R(1,x+13,y-13,7,1);R(0,x+16,y-12,1,1);}
+const FW=[[7,1],[10,2],[3,1],[13,7],[14,3],[2,10],[1,7]];
+SC.push({name:'finale',dur:38,border:0,flash:14,draw(t){
+  // sky
+  R(0,0,0,W,H);RP(chk(0,6),0,0,W,60);R(6,0,60,W,30);RP(chk(6,4),0,90,W,26);R(4,0,116,W,20);RP(chk(4,14),0,136,W,40);
+  stars(t,80,110);
+  // aurora curtains
+  for(let x=0;x<W;x+=2){const b=22+Math.sin(x*0.03+t*0.7)*12+Math.sin(x*0.07+t*1.3)*6;
+    for(let j=0;j<22;j++){if((x/2+j)%2===0&&j>3)continue;R(j<5?13:j<12?5:6,x,b+j,2,1);}}
+  // moon
+  disc(7,232,76,35);disc(1,231,75,33);disc(15,222,68,6);disc(15,242,84,8);disc(15,238,62,4);disc(12,222,68,3);
+  // skyline
+  for(let x=0,i=0;x<W+20;i++){const w=16+Math.floor(hash(i*1.1)*14),h=22+Math.floor(hash(i*2.2)*26);
+    R(0,x,176-h,w,h+30);
+    for(let r=0;r<w/2;r++)R(0,x-1+r,176-h-(w/2-r)+0,w-2*r+2,1);
+    R(1,x+w/2-1,176-h-w/2-1,3,1);
+    for(let wy=176-h+4;wy<170;wy+=8)for(let wx=x+3;wx<x+w-4;wx+=6){
+      if(hash(i*9+wx+wy)>0.35)R(Math.floor(t*2+wx)%9===0&&hash(wx)>0.8?1:7,wx,wy,3,4);}
+    x+=w+2;}
+  R(1,0,176,W,24);R(15,0,176,W,1);for(let y=182;y<200;y+=6)R(15,0,y,W,1);
+  // phase A: sleigh
+  if(t<17){
+    const sp=sleighPos(t);
+    for(let k=1;k<46;k++){const tt=t-k*0.035,q=sleighPos(tt);if(tt<0)break;
+      if(hash(k+Math.floor(t*14))>1-(1-k/46)*0.9){R([7,1,10,3][k%4],q.x+4+(hash(k*3)*6-3),q.y+8+(hash(k*5+Math.floor(t*10))*10-5),k<20?2:1,k<20?2:1);}}
+    const ph=t*14;
+    R(12,sp.x+28,sp.y+4,100,1);
+    reindeer(sp.x+36,sp.y-2+Math.sin(ph)*1,ph,false,t);
+    reindeer(sp.x+66,sp.y-2+Math.sin(ph+1)*1,ph+1.5,false,t);
+    reindeer(sp.x+98,sp.y-2+Math.sin(ph+2)*1,ph+3,true,t);
+    sleigh(sp.x,sp.y);
+    if(sp.x>-20&&sp.x<250&&Math.floor(t*2)%2===0)TS('HO HO HO!',sp.x-6,sp.y-34,1,1,0);
+    if(t<5)TC('SANTA IS COMING TO TOWN',8,Math.floor(t*4)%2?1:7,1,0);
+  }
+  // phase B: fireworks + big tree
+  if(t>=14){
+    const tb=t-14,n=Math.floor(tb/1.1);
+    for(let i=Math.max(0,n-3);i<=n;i++){
+      const st=i*1.1,age=tb-st;if(age<0||age>2.6)continue;
+      const cx=30+hash(i*3.3)*260,cy=22+hash(i*5.7)*55,cols=FW[Math.floor(hash(i*8.1)*FW.length)];
+      if(age<0.1)disc(1,cx,cy,5);
+      for(let k=0;k<30;k++){const a=k/30*6.283+hash(i)*3,sp=26+hash(i+k)*14*(k%2),
+        px=cx+Math.cos(a)*sp*age*(1-age*0.12),py=cy+Math.sin(a)*sp*age*(1-age*0.12)+9*age*age;
+        const c=cols[k%2];R(c,px,py,age<1.6?2:1,age<1.6?2:1);if(age<1.8)R(c,px-Math.cos(a)*2,py-Math.sin(a)*2-1,1,1);}}
+    const p=ease((tb-1)/6);
+    tree(160,184,128*p,99,t);
+    if(tb>7)presents(160,188,t);
+    const msg='MERRY CHRISTMAS';
+    if(tb>2){for(let i=0;i<msg.length;i++){const x=(W-msg.length*16)/2+i*16,y=10+Math.sin(t*4+i*0.5)*6;
+      if(msg[i]!==' ')TS(msg[i],x,y,[1,7,13,3,14,10,1][(i+Math.floor(t*8))%7],2,0);}}
+    if(tb>6)TC('AND A HAPPY NEW YEAR!',34,7,1,0);
+    // scroller on snow
+    const txt="   WISHING YOU PEACE, WARMTH AND A FAST DISK DRIVE THIS CHRISTMAS...   THANKS FOR WATCHING - PRESS 2 TO REPLAY THE TREES   ";
+    const pos=t*60,st=Math.floor(pos/8);
+    for(let i=0;i<42;i++){const ch=txt[(st+i)%txt.length];if(ch!==' ')T(ch,i*8-(pos%8),188,[6,2,5,4][(i+st)%4]);}
+  }
+  if(t<14)snow(t,50,20,1,1);else snow(t,50,20,15,1);
+}});
+
+/* ============================================================
+   MAIN LOOP
+   ============================================================ */
+const BOOT=SC[0].dur,LOOP=SC.slice(1).reduce((a,s)=>a+s.dur,0);
+let started=false,t0=0,fontReady=false;
+function locate(T){
+  if(T<BOOT)return {i:0,t:T};
+  let r=(T-BOOT)%LOOP;for(let i=1;i<SC.length;i++){if(r<SC[i].dur)return {i,t:r};r-=SC[i].dur;}
+  return {i:1,t:0};}
+function jump(i){const off=i===0?0:BOOT+SC.slice(1,i).reduce((a,s)=>a+s.dur,0);t0=performance.now()-off*1000;}
+function frame(now){
+  requestAnimationFrame(frame);
+  if(!fontReady)return;
+  const T=started?(now-t0)/1000:0,{i,t}=locate(T),sc=SC[i];
+  P=beatPulse();
+  // border
+  for(let y=0;y<272;y++){
+    let c=sc.borderFn?sc.borderFn(t,y-SY):sc.border;
+    if(!sc.borderFn&&P>0.7)c=sc.flash;
+    g.fillStyle=PAL[c];g.fillRect(0,y,384,1);}
+  g.save();g.translate(SX,SY);g.beginPath();g.rect(0,0,W,H);g.clip();
+  sc.draw(t);
+  // blinds transition
+  const f=0.45,w=t<f?1-t/f:t>sc.dur-f?(t-(sc.dur-f))/f:0;
+  if(w>0&&i>0||(i===0&&t>sc.dur-f)){const ww=i===0&&t<f?0:w;
+    for(let k=0;k<25;k++){const hh=clamp(ww*1.7-(k/25)*0.7,0,1)*8;if(hh>0)R(0,0,k*8,W,hh);}}
+  g.restore();
+}
+const go=()=>{if(started)return;started=true;startAudio();t0=performance.now();document.getElementById('start').remove();};
+document.getElementById('start').addEventListener('click',go);
+addEventListener('keydown',e=>{
+  if(!started){go();return;}
+  const k=e.key.toLowerCase();
+  if(k==='m'){muted=!muted;if(master)master.gain.value=muted?0:0.55;}
+  else if(k==='f'){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();}
+  else if(k>='1'&&k<='5')jump(+k-1);
+});
+(function init(){
+  const ok=()=>{if(fontReady)return;fontReady=true;gcache={};};
+  if(document.fonts&&document.fonts.load){document.fonts.load('8px "Press Start 2P"').then(ok,ok);setTimeout(ok,2500);}else ok();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
